@@ -15,14 +15,17 @@ from app.models.variant import Variant
 
 
 def _period_financial_totals(db: Session, shop_id: int, start_dt: datetime, end_dt: datetime) -> dict:
-    sale_total = db.scalar(
-        select(func.coalesce(func.sum(Sale.total), 0)).where(
+    sale_total, sale_count = db.execute(
+        select(
+            func.coalesce(func.sum(Sale.total), 0),
+            func.count(Sale.id),
+        ).where(
             Sale.shop_id == shop_id,
             Sale.status == SaleStatus.COMPLETED,
             Sale.created_at >= start_dt,
             Sale.created_at < end_dt,
         )
-    ) or Decimal("0.00")
+    ).one()
     paid_order_total, paid_order_count = db.execute(
         select(
             func.coalesce(func.sum(CustomerOrder.total), 0),
@@ -110,9 +113,16 @@ def _period_financial_totals(db: Session, shop_id: int, start_dt: datetime, end_
             StockMovement.created_at < end_dt,
         )
     ) or 0
-    profit = total_sales - cogs - expenses - stock_use - stock_loss
+    gross_profit = total_sales - cogs
+    profit = gross_profit - expenses - stock_use - stock_loss
     return {
         "total_sales": Decimal(total_sales),
+        "transaction_count": int(sale_count) + int(paid_order_count),
+        "cost_of_goods_sold": Decimal(cogs),
+        "gross_profit": Decimal(gross_profit),
+        "expense_total": Decimal(expenses),
+        "staff_consumption_total": Decimal(stock_use),
+        "damage_total": Decimal(stock_loss),
         "estimated_profit": Decimal(profit),
         "cost_data_complete": (
             incomplete_sales == 0 and incomplete_movements == 0 and paid_order_count == 0
@@ -341,14 +351,15 @@ def summarize_period(
         for row in db.execute(missing_cost_query).all()
     ] if include_report_details else []
 
+    sale_business_day = func.date(func.timezone(BUSINESS_TIMEZONE.key, Sale.created_at))
     daily_query = (
-        select(func.date(Sale.created_at).label("day"), func.sum(Sale.total).label("total"))
+        select(sale_business_day.label("day"), func.sum(Sale.total).label("total"))
         .where(
             Sale.shop_id == shop_id, Sale.status == SaleStatus.COMPLETED,
             Sale.created_at >= start_dt, Sale.created_at < end_dt,
         )
-        .group_by(func.date(Sale.created_at))
-        .order_by(func.date(Sale.created_at))
+        .group_by(sale_business_day)
+        .order_by(sale_business_day)
     )
     daily_breakdown = [
         {
@@ -361,16 +372,17 @@ def summarize_period(
         for r in db.execute(daily_query).all()
     ]
 
+    expense_business_day = func.date(func.timezone(BUSINESS_TIMEZONE.key, Expense.created_at))
     daily_expense_query = (
-        select(func.date(Expense.created_at).label("day"), func.sum(Expense.amount).label("total"))
+        select(expense_business_day.label("day"), func.sum(Expense.amount).label("total"))
         .join(CashSession, CashSession.id == Expense.session_id)
         .where(
             CashSession.shop_id == shop_id,
             Expense.created_at >= start_dt,
             Expense.created_at < end_dt,
         )
-        .group_by(func.date(Expense.created_at))
-        .order_by(func.date(Expense.created_at))
+        .group_by(expense_business_day)
+        .order_by(expense_business_day)
     )
     daily_totals = {entry["date"]: entry for entry in daily_breakdown}
     for order in paid_orders:
@@ -406,9 +418,12 @@ def summarize_period(
         entry["expense_total"] = amount
         entry["net_sales"] = entry["total"] - amount
 
+    stock_movement_business_day = func.date(
+        func.timezone(BUSINESS_TIMEZONE.key, StockMovement.created_at)
+    )
     daily_staff_consumption_query = (
         select(
-            func.date(StockMovement.created_at).label("day"),
+            stock_movement_business_day.label("day"),
             func.sum(-StockMovement.quantity * StockMovement.unit_cost_at_time).label("total"),
         )
         .join(Variant, Variant.id == StockMovement.variant_id)
@@ -419,8 +434,8 @@ def summarize_period(
             StockMovement.created_at >= start_dt,
             StockMovement.created_at < end_dt,
         )
-        .group_by(func.date(StockMovement.created_at))
-        .order_by(func.date(StockMovement.created_at))
+        .group_by(stock_movement_business_day)
+        .order_by(stock_movement_business_day)
     )
     for row in db.execute(daily_staff_consumption_query).all():
         day = row.day.isoformat()
@@ -455,6 +470,12 @@ def summarize_period(
             "start_date": previous_start.isoformat(),
             "end_date": previous_end.isoformat(),
             "total_sales": previous_totals["total_sales"].quantize(Decimal("0.01")),
+            "transaction_count": previous_totals["transaction_count"],
+            "cost_of_goods_sold": previous_totals["cost_of_goods_sold"].quantize(Decimal("0.01")),
+            "gross_profit": previous_totals["gross_profit"].quantize(Decimal("0.01")),
+            "expense_total": previous_totals["expense_total"].quantize(Decimal("0.01")),
+            "staff_consumption_total": previous_totals["staff_consumption_total"].quantize(Decimal("0.01")),
+            "damage_total": previous_totals["damage_total"].quantize(Decimal("0.01")),
             "estimated_profit": previous_totals["estimated_profit"].quantize(Decimal("0.01")),
             "cost_data_complete": previous_totals["cost_data_complete"],
             "sales_change": sales_change.quantize(Decimal("0.01")),
@@ -482,6 +503,15 @@ def summarize_period(
             and uncosted_stock_use_count == 0
             and not paid_orders
         ),
+        "cost_data_issues": [
+            issue
+            for condition, issue in (
+                (incomplete_cost_count > 0, "sale_items_missing_cost"),
+                (uncosted_stock_use_count > 0, "stock_movements_missing_cost"),
+                (bool(paid_orders), "paid_online_orders_missing_cost"),
+            )
+            if condition
+        ],
         "profit_status": (
             "incomplete" if incomplete_cost_count or uncosted_stock_use_count or paid_orders else
             "profit" if estimated_profit > 0 else

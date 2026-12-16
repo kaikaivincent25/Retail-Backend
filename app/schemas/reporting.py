@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 class DailyTotal(BaseModel):
     date: str
@@ -32,6 +32,12 @@ class PeriodComparison(BaseModel):
     start_date: str
     end_date: str
     total_sales: Decimal
+    transaction_count: int = 0
+    cost_of_goods_sold: Decimal = Decimal("0.00")
+    gross_profit: Decimal = Decimal("0.00")
+    expense_total: Decimal = Decimal("0.00")
+    staff_consumption_total: Decimal = Decimal("0.00")
+    damage_total: Decimal = Decimal("0.00")
     estimated_profit: Decimal
     cost_data_complete: bool
     sales_change: Decimal
@@ -51,6 +57,7 @@ class PeriodReport(BaseModel):
     cost_of_goods_sold: Decimal = Decimal("0.00")
     gross_profit: Decimal = Decimal("0.00")
     cost_data_complete: bool = False
+    cost_data_issues: list[str] = Field(default_factory=list)
     profit_status: str = "incomplete"
     damage_total: Decimal = Decimal("0.00")
     comparison: PeriodComparison
