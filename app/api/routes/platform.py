@@ -1,7 +1,7 @@
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_platform_owner
@@ -59,8 +59,19 @@ def _platform_subscription_counts(db: Session):
 def overview(db: Session = Depends(get_db), _: PlatformUser = Depends(require_platform_owner)):
     total, active, trialing, paid, expired = _platform_subscription_counts(db)
     total_active_users = db.scalar(select(func.count(User.id)).where(User.is_active.is_(True))) or 0
+    monthly_revenue = case(
+        (
+            Subscription.billing_cycle == "six_month",
+            func.coalesce(BillingPlan.six_month_price, BillingPlan.monthly_price * 6) / 6,
+        ),
+        (
+            Subscription.billing_cycle == "annual",
+            func.coalesce(BillingPlan.annual_price, BillingPlan.monthly_price * 12) / 12,
+        ),
+        else_=BillingPlan.monthly_price,
+    )
     revenue = db.scalar(
-        select(func.coalesce(func.sum(BillingPlan.monthly_price), 0))
+        select(func.coalesce(func.sum(monthly_revenue), 0))
         .select_from(Subscription)
         .join(BillingPlan, BillingPlan.id == Subscription.plan_id)
         .where(Subscription.status == "active", Subscription.service_suspended.is_(False))
@@ -98,8 +109,29 @@ def update_billing_plan(
     plan = db.scalar(select(BillingPlan).where(BillingPlan.code == plan_code))
     if plan is None:
         raise HTTPException(status_code=404, detail="Billing plan not found")
-    if plan.code == "free" and (payload.monthly_price != 0 or payload.annual_price not in (None, 0)):
+    six_month_price = (
+        payload.six_month_price
+        if "six_month_price" in payload.model_fields_set
+        else plan.six_month_price
+    )
+    is_active = payload.is_active if payload.is_active is not None else plan.is_active
+    if plan.code == "free" and (
+        payload.monthly_price != 0
+        or six_month_price not in (None, 0)
+        or payload.annual_price not in (None, 0)
+        or not is_active
+    ):
         raise HTTPException(status_code=422, detail="The Free plan must remain priced at zero")
+    if plan.is_active and not is_active and plan.code != "free":
+        other_active_paid_plans = db.scalar(
+            select(func.count(BillingPlan.id)).where(
+                BillingPlan.is_active.is_(True),
+                BillingPlan.code != "free",
+                BillingPlan.id != plan.id,
+            )
+        ) or 0
+        if other_active_paid_plans == 0:
+            raise HTTPException(status_code=422, detail="At least one paid plan must remain active")
 
     unknown_features = set(payload.features) - PLAN_FEATURE_KEYS
     if unknown_features:
@@ -118,17 +150,23 @@ def update_billing_plan(
     )
     previous_values = {
         "monthly_price": plan.monthly_price,
+        "six_month_price": plan.six_month_price,
         "annual_price": plan.annual_price,
         "max_users": plan.max_users,
+        "is_active": plan.is_active,
     }
     plan.monthly_price = payload.monthly_price
+    plan.six_month_price = six_month_price
     plan.annual_price = payload.annual_price
     plan.max_users = payload.max_users
+    plan.is_active = is_active
     plan.features = updated_features
     updated_values = {
         "monthly_price": plan.monthly_price,
+        "six_month_price": plan.six_month_price,
         "annual_price": plan.annual_price,
         "max_users": plan.max_users,
+        "is_active": plan.is_active,
     }
     changed_values = [
         f"{field}: {previous_values[field]} -> {updated_values[field]}"

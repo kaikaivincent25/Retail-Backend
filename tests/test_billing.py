@@ -12,6 +12,7 @@ from app.api.deps import get_current_user_for_billing
 from app.core.database import Base, get_db
 from app.main import app
 from app.models.billing import (
+    BillingPayment,
     BillingPaymentStatus,
     BillingPlan,
     Subscription,
@@ -45,6 +46,8 @@ def billing_client() -> Generator[tuple[TestClient, sessionmaker[Session], User]
             code="business",
             name="Business",
             monthly_price=999,
+            six_month_price=5994,
+            annual_price=9990,
             features={"online_store": True, "reports.full": True},
         )
         starter_plan = BillingPlan(
@@ -124,7 +127,7 @@ def test_checkout_becomes_available_only_after_trial_expiry(billing_client, monk
         subscription.current_period_end = subscription.trial_ends_at
         db.commit()
 
-    def fake_checkout(db, *, shop_id, user_id, plan, phone_number, amount=None, period_days=30):
+    def fake_checkout(db, *, shop_id, user_id, plan, phone_number, amount=None, billing_cycle="monthly"):
         return SimpleNamespace(
             id=1,
             phone_number=phone_number,
@@ -138,3 +141,87 @@ def test_checkout_becomes_available_only_after_trial_expiry(billing_client, monk
     )
 
     assert checkout.status_code == 202, checkout.text
+
+
+@pytest.mark.parametrize(
+    ("billing_cycle", "amount", "months"),
+    [
+        ("monthly", 999, 1),
+        ("six_month", 5994, 6),
+        ("annual", 9990, 12),
+    ],
+)
+def test_checkout_selects_price_and_activates_the_matching_term(
+    billing_client, monkeypatch, billing_cycle, amount, months
+):
+    client, test_session, user = billing_client
+    with test_session() as db:
+        subscription = db.scalar(select(Subscription).where(Subscription.shop_id == user.shop_id))
+        subscription.current_period_end = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+
+    def fake_checkout(db, *, shop_id, user_id, plan, phone_number, amount=None, billing_cycle="monthly"):
+        payment = BillingPayment(
+            id=42,
+            shop_id=shop_id,
+            user_id=user_id,
+            plan_id=plan.id,
+            amount=amount,
+            phone_number="254712345678",
+            status=BillingPaymentStatus.PENDING,
+            checkout_request_id="checkout-request",
+            merchant_request_id="merchant-request",
+            billing_cycle=billing_cycle,
+        )
+        db.add(payment)
+        db.commit()
+        return payment
+
+    monkeypatch.setattr("app.api.routes.billing.create_billing_payment", fake_checkout)
+    checkout = client.post(
+        "/billing/mpesa/checkout",
+        json={
+            "plan_code": "business",
+            "phone_number": "0712345678",
+            "billing_cycle": billing_cycle,
+        },
+    )
+    assert checkout.status_code == 202, checkout.text
+    assert checkout.json()["amount"] == amount
+
+    callback = client.post(
+        "/billing/mpesa/callback",
+        json={
+            "Body": {
+                "stkCallback": {
+                    "CheckoutRequestID": "checkout-request",
+                    "MerchantRequestID": "merchant-request",
+                    "ResultCode": 0,
+                    "CallbackMetadata": {
+                        "Item": [
+                            {"Name": "Amount", "Value": amount},
+                            {"Name": "MpesaReceiptNumber", "Value": "RIS123"},
+                            {"Name": "PhoneNumber", "Value": 254712345678},
+                        ]
+                    },
+                }
+            }
+        },
+    )
+    assert callback.status_code == 200, callback.text
+
+    with test_session() as db:
+        subscription = db.scalar(select(Subscription).where(Subscription.shop_id == user.shop_id))
+        assert subscription.billing_cycle == billing_cycle
+        expected_end = subscription.current_period_start
+        month_index = expected_end.month - 1 + months
+        year = expected_end.year + month_index // 12
+        month = month_index % 12 + 1
+        from calendar import monthrange
+
+        expected_end = expected_end.replace(
+            year=year,
+            month=month,
+            day=min(expected_end.day, monthrange(year, month)[1]),
+        )
+        assert subscription.current_period_end == expected_end

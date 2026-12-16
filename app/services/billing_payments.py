@@ -1,6 +1,5 @@
 import logging
 from decimal import Decimal, InvalidOperation
-from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -8,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.billing import BillingPayment, BillingPaymentStatus, BillingPlan, Subscription, SubscriptionStatus
+from app.services.billing import add_billing_months, utc_now
 from app.services.mpesa import normalize_phone_number, request_stk_push_for_reference
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ def create_billing_payment(
     plan: BillingPlan,
     phone_number: str,
     amount: int | None = None,
-    period_days: int = 30,
+    billing_cycle: str = "monthly",
 ) -> BillingPayment:
     phone = normalize_phone_number(phone_number)
     charge_amount = amount if amount is not None else plan.monthly_price
@@ -32,14 +32,14 @@ def create_billing_payment(
         amount=Decimal(charge_amount),
         phone_number=phone,
         status=BillingPaymentStatus.PENDING,
-        billing_cycle="annual" if period_days == 365 else "monthly",
+        billing_cycle=billing_cycle,
     )
     db.add(payment)
     db.flush()
     try:
         identifiers = request_stk_push_for_reference(
             reference=f"BILL{payment.id}",
-            description=f"RIS {plan.name}",
+            description=f"RIS {plan.name} {billing_cycle.replace('_', ' ')}",
             amount=payment.amount,
             phone_number=phone,
             callback_url=settings.MPESA_BILLING_CALLBACK_URL,
@@ -98,21 +98,25 @@ def process_billing_stk_callback(db: Session, payload: dict[str, Any]) -> bool:
         logger.error("Billing callback details did not match payment %s", payment.id)
         return False
 
-    payment.status = BillingPaymentStatus.COMPLETED
-    payment.receipt_number = receipt
     subscription = db.scalar(select(Subscription).where(Subscription.shop_id == payment.shop_id).with_for_update())
     if subscription is None:
         logger.error("No subscription found for billing payment %s", payment.id)
         return False
-    from app.services.billing import utc_now
+    cycle_months = {"monthly": 1, "six_month": 6, "annual": 12}.get(payment.billing_cycle)
+    if cycle_months is None:
+        logger.error("Unknown billing cycle %s for payment %s", payment.billing_cycle, payment.id)
+        return False
 
+    payment.status = BillingPaymentStatus.COMPLETED
+    payment.receipt_number = receipt
     start = utc_now()
     subscription.plan_id = payment.plan_id
     subscription.status = SubscriptionStatus.ACTIVE
+    subscription.billing_cycle = payment.billing_cycle
     subscription.trial_ends_at = None
     subscription.canceled_at = None
     subscription.current_period_start = start
-    subscription.current_period_end = start + timedelta(days=365 if payment.billing_cycle == "annual" else 30)
+    subscription.current_period_end = add_billing_months(start, cycle_months)
     subscription.grace_period_ends_at = None
     subscription.service_suspended = False
     db.commit()

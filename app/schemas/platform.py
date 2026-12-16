@@ -36,6 +36,7 @@ class PlatformBillingPlanRead(BaseModel):
     code: str
     name: str
     monthly_price: int
+    six_month_price: int | None
     annual_price: int | None
     max_users: int | None
     features: dict[str, bool]
@@ -44,9 +45,11 @@ class PlatformBillingPlanRead(BaseModel):
 
 class PlatformBillingPlanUpdate(BaseModel):
     monthly_price: int = Field(ge=0)
+    six_month_price: int | None = Field(default=None, ge=0)
     annual_price: int | None = Field(default=None, ge=0)
     max_users: int | None = Field(default=None, ge=1)
     features: dict[str, bool]
+    is_active: bool | None = None
 
 
 class PlatformOverview(BaseModel):

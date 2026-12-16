@@ -1,3 +1,4 @@
+import calendar
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
@@ -15,6 +16,7 @@ MANAGEABLE_FEATURES = frozenset({
     "reports.full",
 })
 PLAN_FEATURE_KEYS = MANAGEABLE_FEATURES | frozenset({
+    "inventory.reports",
     "reports.basic",
     "reports.export",
     "scheduled.reports",
@@ -24,6 +26,14 @@ PLAN_FEATURE_KEYS = MANAGEABLE_FEATURES | frozenset({
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def add_billing_months(value: datetime, months: int) -> datetime:
+    month_index = value.month - 1 + months
+    year = value.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
 
 
 def _as_utc(value: datetime) -> datetime:

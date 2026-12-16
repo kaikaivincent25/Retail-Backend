@@ -47,6 +47,7 @@ def get_billing(db: Session = Depends(get_db), user: User = Depends(get_current_
         status=current_status(subscription, now),
         trial_ends_at=subscription.trial_ends_at,
         trial_used=subscription.trial_used,
+        billing_cycle=subscription.billing_cycle,
         canceled_at=subscription.canceled_at,
         current_period_start=subscription.current_period_start,
         current_period_end=subscription.current_period_end,
@@ -63,12 +64,16 @@ def start_trial(db: Session = Depends(get_db), user: User = Depends(get_current_
     subscription, current_plan = get_subscription(db, user.shop_id)
     if current_plan.code != "free" or subscription.trial_used:
         raise HTTPException(status_code=409, detail="The free trial has already been used")
-    business_plan = db.scalar(select(BillingPlan).where(BillingPlan.code == "business", BillingPlan.is_active.is_(True)))
-    if business_plan is None:
-        raise HTTPException(status_code=503, detail="Business trial plan is not configured")
+    trial_plan = db.scalar(
+        select(BillingPlan)
+        .where(BillingPlan.code != "free", BillingPlan.is_active.is_(True))
+        .order_by(BillingPlan.monthly_price)
+    )
+    if trial_plan is None:
+        raise HTTPException(status_code=503, detail="A paid trial plan is not configured")
     start = utc_now()
     end = start + timedelta(days=TRIAL_DAYS)
-    subscription.plan_id = business_plan.id
+    subscription.plan_id = trial_plan.id
     subscription.status = SubscriptionStatus.TRIALING
     subscription.trial_ends_at = end
     subscription.trial_used = True
@@ -138,14 +143,16 @@ def create_mpesa_checkout(
     subscription, _ = get_subscription(db, user.shop_id)
     if current_status(subscription) == SubscriptionStatus.TRIALING:
         raise HTTPException(status_code=409, detail="Payment is available only after your trial has fully ended")
-    if payload.billing_cycle == "annual":
+    if payload.billing_cycle == "six_month":
+        if plan.six_month_price is None or plan.six_month_price <= 0:
+            raise HTTPException(status_code=422, detail="Six-month billing is not available for this plan")
+        amount = plan.six_month_price
+    elif payload.billing_cycle == "annual":
         if plan.annual_price is None or plan.annual_price <= 0:
             raise HTTPException(status_code=422, detail="Annual billing is not available for this plan")
         amount = plan.annual_price
-        period_days = 365
     else:
         amount = plan.monthly_price
-        period_days = 30
     if amount <= 0:
         raise HTTPException(status_code=422, detail="This plan cannot be paid through M-Pesa")
     try:
@@ -156,7 +163,7 @@ def create_mpesa_checkout(
             plan=plan,
             phone_number=payload.phone_number,
             amount=amount,
-            period_days=period_days,
+            billing_cycle=payload.billing_cycle,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

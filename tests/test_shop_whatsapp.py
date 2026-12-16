@@ -159,16 +159,21 @@ def test_platform_owner_can_edit_plan_prices_limits_and_features(whatsapp_client
             "/platform/plans/business",
             json={
                 "monthly_price": 1299,
+                "six_month_price": 7200,
                 "annual_price": 12990,
                 "max_users": 18,
-                "features": {"online_store": True, "reports.full": True},
+                "is_active": True,
+                "features": {"inventory.reports": True, "online_store": True, "reports.full": True},
             },
         )
 
         assert response.status_code == 200, response.text
         assert response.json()["monthly_price"] == 1299
+        assert response.json()["six_month_price"] == 7200
         assert response.json()["annual_price"] == 12990
         assert response.json()["max_users"] == 18
+        assert response.json()["is_active"] is True
+        assert response.json()["features"]["inventory.reports"] is True
         assert response.json()["features"]["reports.full"] is True
         assert db.query(PlatformAuditLog).filter_by(action="billing_plan_updated").count() == 1
 
@@ -177,6 +182,19 @@ def test_platform_owner_can_edit_plan_prices_limits_and_features(whatsapp_client
             json={"monthly_price": 99, "annual_price": 0, "max_users": 2, "features": {}},
         )
         assert free_price_response.status_code == 422
+
+        disable_last_paid_plan = client.patch(
+            "/platform/plans/business",
+            json={
+                "monthly_price": 1299,
+                "six_month_price": 7200,
+                "annual_price": 12990,
+                "max_users": 18,
+                "features": {"online_store": True, "reports.full": True},
+                "is_active": False,
+            },
+        )
+        assert disable_last_paid_plan.status_code == 422
     finally:
         app.dependency_overrides.pop(require_platform_owner, None)
 
