@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import require_manager
@@ -287,11 +287,8 @@ def get_performance(
         .join(Product, Product.id == Variant.product_id)
         .where(
             Product.shop_id == user.shop_id,
-            or_(
-                StockMovement.movement_type == MovementType.DAMAGE,
-                (StockMovement.movement_type == MovementType.ADJUSTMENT)
-                & (StockMovement.quantity < 0),
-            ),
+            StockMovement.movement_type == MovementType.DAMAGE,
+            StockMovement.quantity < 0,
             StockMovement.created_at >= start_dt,
             StockMovement.created_at <= end_dt,
         )

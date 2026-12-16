@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 
 import pytest
@@ -18,6 +18,7 @@ from app.models import (
     JournalLine,
     MovementType,
     PaymentMethod,
+    Product,
     Sale,
     SaleItem,
     SaleStatus,
@@ -27,7 +28,10 @@ from app.models import (
     StockMovement,
     User,
     UserRole,
+    Unit,
+    Variant,
 )
+from app.api.routes.accounting import get_performance
 from app.services.accounting import (
     AccountingError,
     _create_or_verify_entry,
@@ -35,6 +39,7 @@ from app.services.accounting import (
     post_completed_sale,
     post_expense,
 )
+from app.services.reporting import _period_financial_totals
 
 
 @pytest.fixture
@@ -343,3 +348,70 @@ def test_accounting_api_is_manager_only_and_shop_scoped(accounting_db):
     finally:
         app.dependency_overrides.pop(get_db, None)
         app.dependency_overrides.pop(get_current_user, None)
+
+
+def test_electronics_report_counts_only_explicit_damage_as_writeoff(accounting_db):
+    db, shop, manager = accounting_db
+    shop.business_type = "electronics"
+    product = Product(shop_id=shop.id, name="Phone")
+    db.add(product)
+    db.flush()
+    variant = Variant(
+        product_id=product.id,
+        name="Standard",
+        unit=Unit.PIECE,
+        selling_price=Decimal("100.00"),
+        cost_price=Decimal("15.00"),
+        cost_price_is_known=True,
+        quantity=7,
+    )
+    db.add(variant)
+    db.flush()
+
+    now = datetime.now(timezone.utc)
+    db.add_all(
+        [
+            StockMovement(
+                variant_id=variant.id,
+                movement_type=MovementType.DAMAGE,
+                quantity=-1,
+                previous_quantity=8,
+                new_quantity=7,
+                user_id=manager.id,
+                unit_cost_at_time=Decimal("15.00"),
+                created_at=now,
+            ),
+            StockMovement(
+                variant_id=variant.id,
+                movement_type=MovementType.ADJUSTMENT,
+                quantity=-1,
+                previous_quantity=7,
+                new_quantity=6,
+                reason="Stocktake correction",
+                user_id=manager.id,
+                unit_cost_at_time=Decimal("20.00"),
+                created_at=now,
+            ),
+            StockMovement(
+                variant_id=variant.id,
+                movement_type=MovementType.ADJUSTMENT,
+                quantity=-1,
+                previous_quantity=6,
+                new_quantity=5,
+                reason="Uncosted correction",
+                user_id=manager.id,
+                unit_cost_at_time=None,
+                created_at=now,
+            ),
+        ]
+    )
+    db.flush()
+
+    day_start = datetime.combine(date.today(), time.min, tzinfo=timezone.utc)
+    day_end = datetime.combine(date.today(), time.max, tzinfo=timezone.utc)
+    report_totals = _period_financial_totals(db, shop.id, day_start, day_end)
+    performance = get_performance(date.today(), date.today(), db, manager)
+
+    assert report_totals["damage_total"] == Decimal("15.00")
+    assert report_totals["cost_data_complete"] is True
+    assert performance.stock_adjustments == Decimal("15.00")

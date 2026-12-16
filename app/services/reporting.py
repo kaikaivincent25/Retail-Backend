@@ -1,7 +1,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.business_time import BUSINESS_TIMEZONE, business_day_bounds
@@ -75,11 +75,8 @@ def _period_financial_totals(db: Session, shop_id: int, start_dt: datetime, end_
         .join(Product, Product.id == Variant.product_id)
         .where(
             Product.shop_id == shop_id,
-            or_(
-                StockMovement.movement_type == MovementType.DAMAGE,
-                (StockMovement.movement_type == MovementType.ADJUSTMENT)
-                & (StockMovement.quantity < 0),
-            ),
+            StockMovement.movement_type == MovementType.DAMAGE,
+            StockMovement.quantity < 0,
             StockMovement.unit_cost_at_time.is_not(None),
             StockMovement.created_at >= start_dt,
             StockMovement.created_at < end_dt,
@@ -104,9 +101,10 @@ def _period_financial_totals(db: Session, shop_id: int, start_dt: datetime, end_
             Product.shop_id == shop_id,
             or_(
                 StockMovement.movement_type == MovementType.STAFF_CONSUMPTION,
-                StockMovement.movement_type == MovementType.DAMAGE,
-                (StockMovement.movement_type == MovementType.ADJUSTMENT)
-                & (StockMovement.quantity < 0),
+                and_(
+                    StockMovement.movement_type == MovementType.DAMAGE,
+                    StockMovement.quantity < 0,
+                ),
             ),
             StockMovement.unit_cost_at_time.is_(None),
             StockMovement.created_at >= start_dt,
@@ -218,9 +216,10 @@ def summarize_period(
             Product.shop_id == shop_id,
             or_(
                 StockMovement.movement_type == MovementType.STAFF_CONSUMPTION,
-                StockMovement.movement_type == MovementType.DAMAGE,
-                (StockMovement.movement_type == MovementType.ADJUSTMENT)
-                & (StockMovement.quantity < 0),
+                and_(
+                    StockMovement.movement_type == MovementType.DAMAGE,
+                    StockMovement.quantity < 0,
+                ),
             ),
             StockMovement.created_at >= start_dt,
             StockMovement.created_at < end_dt,
@@ -234,11 +233,8 @@ def summarize_period(
         .join(Product, Product.id == Variant.product_id)
         .where(
             Product.shop_id == shop_id,
-            or_(
-                StockMovement.movement_type == MovementType.DAMAGE,
-                (StockMovement.movement_type == MovementType.ADJUSTMENT)
-                & (StockMovement.quantity < 0),
-            ),
+            StockMovement.movement_type == MovementType.DAMAGE,
+            StockMovement.quantity < 0,
             StockMovement.created_at >= start_dt,
             StockMovement.created_at < end_dt,
             StockMovement.unit_cost_at_time.is_not(None),
