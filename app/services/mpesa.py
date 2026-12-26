@@ -33,6 +33,35 @@ class MpesaRequestError(Exception):
 class StkQueryStatus(str, enum.Enum):
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+def parse_stk_callback_payload(payload: Any) -> tuple[dict[str, Any], str, str, int]:
+    """Validate the small, stable part of Daraja's callback envelope."""
+    if not isinstance(payload, dict):
+        raise ValueError("Malformed Safaricom STK callback.")
+    body = payload.get("Body")
+    callback = body.get("stkCallback") if isinstance(body, dict) else None
+    if not isinstance(callback, dict):
+        raise ValueError("Malformed Safaricom STK callback.")
+
+    checkout_request_id = callback.get("CheckoutRequestID")
+    merchant_request_id = callback.get("MerchantRequestID")
+    raw_result_code = callback.get("ResultCode")
+    if not isinstance(checkout_request_id, str) or not checkout_request_id.strip():
+        raise ValueError("Malformed Safaricom STK callback.")
+    if not isinstance(merchant_request_id, str) or not merchant_request_id.strip():
+        raise ValueError("Malformed Safaricom STK callback.")
+    if len(checkout_request_id) > 100 or len(merchant_request_id) > 100:
+        raise ValueError("Malformed Safaricom STK callback.")
+    if isinstance(raw_result_code, bool):
+        raise ValueError("Malformed Safaricom STK callback.")
+    try:
+        result_code = int(raw_result_code)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Malformed Safaricom STK callback.") from exc
+    if result_code < 0:
+        raise ValueError("Malformed Safaricom STK callback.")
+    return callback, checkout_request_id.strip(), merchant_request_id.strip(), result_code
     PENDING = "pending"
 
 
@@ -224,17 +253,12 @@ def query_stk_status(checkout_request_id: str) -> StkQueryStatus:
 
 
 def process_stk_callback(db: Session, payload: dict[str, Any]) -> bool:
-    try:
-        callback = payload["Body"]["stkCallback"]
-        checkout_request_id = callback["CheckoutRequestID"]
-        result_code = int(callback["ResultCode"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("Malformed Safaricom STK callback.") from exc
+    callback, checkout_request_id, merchant_request_id, result_code = parse_stk_callback_payload(payload)
 
     sale = db.scalar(
         select(Sale)
         .where(
-            Sale.mpesa_checkout_request_id == str(checkout_request_id),
+            Sale.mpesa_checkout_request_id == checkout_request_id,
             Sale.payment_method == PaymentMethod.MPESA,
         )
         .options(selectinload(Sale.items))
@@ -245,7 +269,7 @@ def process_stk_callback(db: Session, payload: dict[str, Any]) -> bool:
         return False
     if sale.status != SaleStatus.PENDING:
         return True
-    if str(callback.get("MerchantRequestID")) != sale.mpesa_merchant_request_id:
+    if merchant_request_id != sale.mpesa_merchant_request_id:
         logger.error("Daraja merchant request did not match pending sale %s", sale.id)
         return False
 

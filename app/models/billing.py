@@ -70,6 +70,7 @@ class BillingPayment(TimestampMixin, Base):
     __tablename__ = "billing_payments"
     __table_args__ = (
         UniqueConstraint("checkout_request_id", name="uq_billing_payments_checkout_request_id"),
+        UniqueConstraint("receipt_number", name="uq_billing_payments_receipt_number"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -1,14 +1,15 @@
 import secrets
 import re
+import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import require_cashier
+from app.api.deps import require_cashier, require_manager
 from app.core.database import get_db
 from app.models.customer_order import (
     CustomerOrder,
@@ -25,6 +26,7 @@ from app.models.shop import Shop
 from app.models.user import User
 from app.models.variant import Variant
 from app.models.sale import PaymentMethod
+from app.models.sale import Sale
 from app.services.cash_sessions import get_open_session
 from app.services.order_reservations import (
     active_reserved_quantity,
@@ -38,6 +40,7 @@ from app.services.mpesa import (
     MpesaConfigurationError,
     MpesaRequestError,
     normalize_phone_number,
+    parse_stk_callback_payload,
     query_stk_status,
     request_stk_push_for_reference,
     StkQueryStatus,
@@ -60,6 +63,7 @@ from app.schemas.customer_order import (
 
 public_router = APIRouter(prefix="/public", tags=["Customer orders"])
 private_router = APIRouter(prefix="/orders", tags=["Customer orders"])
+logger = logging.getLogger(__name__)
 TRACKING_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 TRACKING_CODE_LENGTH = 12
 CUSTOMER_REMINDER_DELAY = timedelta(minutes=30)
@@ -111,7 +115,6 @@ def _public_order(order: CustomerOrder) -> PublicOrderRead:
         fulfilment=order.fulfilment,
         payment_method=order.payment_method,
         payment_status=order.payment_status,
-        mpesa_receipt_number=order.mpesa_receipt_number,
         customer_name=order.customer_name,
         subtotal=order.subtotal,
         total=order.total,
@@ -209,9 +212,24 @@ def _pending_order_number(shop: Shop) -> str:
 
 
 @public_router.post("/shops/{slug}/orders", response_model=PublicOrderRead, status_code=status.HTTP_201_CREATED)
-def create_customer_order(slug: str, payload: CustomerOrderCreate, db: Session = Depends(get_db)):
+def create_customer_order(
+    slug: str,
+    payload: CustomerOrderCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=100),
+    db: Session = Depends(get_db),
+):
     expire_reservations(db)
     shop = _get_public_shop(db, slug)
+    normalized_idempotency_key = idempotency_key.strip() if idempotency_key else None
+    if normalized_idempotency_key:
+        existing_order = db.scalar(
+            _order_query(None).where(
+                CustomerOrder.shop_id == shop.id,
+                CustomerOrder.idempotency_key == normalized_idempotency_key,
+            )
+        )
+        if existing_order is not None:
+            return _public_order(existing_order)
     variant_ids = [item.variant_id for item in payload.items]
     variants = db.scalars(
         select(Variant)
@@ -279,6 +297,7 @@ def create_customer_order(slug: str, payload: CustomerOrderCreate, db: Session =
         order_number=_pending_order_number(shop),
         public_token=public_token,
         tracking_code=_new_tracking_code(db),
+        idempotency_key=normalized_idempotency_key,
         fulfilment=payload.fulfilment,
         payment_method=payload.payment_method,
         customer_name=payload.customer_name.strip(),
@@ -597,7 +616,9 @@ def initiate_order_mpesa(public_token: str, db: Session = Depends(get_db)):
             details=f"M-Pesa payment could not be started: {exc}",
         )
         db.commit()
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        error_id = secrets.token_hex(8)
+        logger.exception("Customer order M-Pesa request failure [%s]", error_id)
+        raise HTTPException(status_code=502, detail=f"M-Pesa payment could not be started. Reference: {error_id}") from exc
     order.payment_status = OrderPaymentStatus.INITIATED
     order.mpesa_phone_number = phone
     order.mpesa_checkout_request_id = identifiers["checkout_request_id"]
@@ -623,7 +644,9 @@ def query_order_mpesa(public_token: str, db: Session = Depends(get_db)):
         try:
             result = query_stk_status(order.mpesa_checkout_request_id)
         except MpesaRequestError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            error_id = secrets.token_hex(8)
+            logger.exception("Customer order M-Pesa status failure [%s]", error_id)
+            raise HTTPException(status_code=502, detail=f"M-Pesa payment status is temporarily unavailable. Reference: {error_id}") from exc
         if result == StkQueryStatus.FAILED:
             order.payment_status = OrderPaymentStatus.FAILED
             _record_order_event(
@@ -645,7 +668,7 @@ def confirm_order_manual_payment(
     order_id: int,
     receipt_number: str = Query(..., min_length=1, max_length=30),
     db: Session = Depends(get_db),
-    user: User = Depends(require_cashier),
+    user: User = Depends(require_manager),
 ):
     order = db.scalar(_order_query(order_id).where(CustomerOrder.shop_id == user.shop_id).with_for_update())
     if order is None:
@@ -659,6 +682,17 @@ def confirm_order_manual_payment(
         if order.mpesa_receipt_number == receipt:
             return order
         raise HTTPException(status_code=409, detail="Payment has already been recorded")
+    duplicate_receipt = db.scalar(
+        select(Sale.id).where(Sale.mpesa_receipt_number == receipt)
+    )
+    duplicate_order_receipt = db.scalar(
+        select(CustomerOrder.id).where(
+            CustomerOrder.mpesa_receipt_number == receipt,
+            CustomerOrder.id != order.id,
+        )
+    )
+    if duplicate_receipt is not None or duplicate_order_receipt is not None:
+        raise HTTPException(status_code=409, detail="This M-Pesa receipt has already been recorded")
     order.payment_status = OrderPaymentStatus.PAID
     order.mpesa_receipt_number = receipt
     order.payment_reference = receipt
@@ -785,18 +819,13 @@ def get_customer_order_history(
 
 
 def process_order_mpesa_callback(db: Session, payload: dict[str, Any]) -> bool:
-    try:
-        callback = payload["Body"]["stkCallback"]
-        checkout_id = str(callback["CheckoutRequestID"])
-        result_code = int(callback["ResultCode"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("Malformed Safaricom STK callback.") from exc
+    callback, checkout_id, merchant_request_id, result_code = parse_stk_callback_payload(payload)
     order = db.scalar(_order_query(None).where(CustomerOrder.mpesa_checkout_request_id == checkout_id).with_for_update())
     if order is None:
         return False
     if order.payment_status == OrderPaymentStatus.PAID:
         return True
-    if str(callback.get("MerchantRequestID")) != order.mpesa_merchant_request_id:
+    if merchant_request_id != order.mpesa_merchant_request_id:
         return False
     if result_code != 0:
         order.payment_status = OrderPaymentStatus.FAILED

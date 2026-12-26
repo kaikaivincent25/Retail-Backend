@@ -1,4 +1,6 @@
 from datetime import timedelta
+import logging
+import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
@@ -14,6 +16,13 @@ from app.services.mpesa import MpesaConfigurationError, MpesaRequestError
 from app.services.billing import TRIAL_DAYS, current_status, get_subscription, utc_now
 
 router = APIRouter(prefix="/billing", tags=["Billing"])
+logger = logging.getLogger(__name__)
+
+
+def _billing_provider_failure(message: str, exc: Exception) -> HTTPException:
+    error_id = secrets.token_hex(8)
+    logger.exception("Billing provider failure [%s]", error_id, exc_info=exc)
+    return HTTPException(status_code=502, detail=f"{message} Reference: {error_id}")
 
 
 @router.get("/plans", response_model=list[BillingPlanRead])
@@ -168,9 +177,9 @@ def create_mpesa_checkout(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except MpesaConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise _billing_provider_failure("Billing payment service is not configured.", exc) from exc
     except MpesaRequestError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise _billing_provider_failure("Billing payment could not be started.", exc) from exc
     return MpesaCheckoutRead(
         payment_id=payment.id,
         plan_name=plan.name,

@@ -1,4 +1,5 @@
 import logging
+import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import String, case, delete, func, or_, select
@@ -46,8 +47,10 @@ def create_product_image_upload(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ProductImageStorageError as exc:
         logger.exception("Could not prepare product image upload for shop %s", user.shop_id)
+        error_id = secrets.token_hex(8)
         status_code = 503 if "not configured" in str(exc).lower() else 502
-        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        message = "Product image storage is not configured." if status_code == 503 else "Product image upload is temporarily unavailable."
+        raise HTTPException(status_code=status_code, detail=f"{message} Reference: {error_id}") from exc
 
 
 def validate_product_payloads(

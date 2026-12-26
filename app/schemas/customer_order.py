@@ -108,7 +108,6 @@ class PublicOrderRead(BaseModel):
     fulfilment: OrderFulfilment
     payment_method: OrderPaymentMethod
     payment_status: OrderPaymentStatus
-    mpesa_receipt_number: str | None = None
     customer_name: str
     subtotal: Decimal
     total: Decimal

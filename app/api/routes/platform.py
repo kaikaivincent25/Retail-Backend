@@ -1,12 +1,12 @@
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Response, status
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_platform_owner
 from app.core.database import get_db
-from app.core.security import create_access_token, verify_password
+from app.core.security import clear_auth_cookie, create_access_token, set_auth_cookie, verify_password
 from app.models.activity_log import ActivityLog
 from app.models.billing import BillingPlan, Subscription
 from app.models.platform import PlatformAuditLog, PlatformUser
@@ -32,15 +32,37 @@ router = APIRouter(prefix="/platform", tags=["Platform"])
 
 @router.post("/auth/login", response_model=Token)
 def platform_login(
-    username: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)
+    response: Response,
+    username: str = Form(...),
+    password: str = Form(...),
+    db: Session = Depends(get_db),
 ):
     user = db.scalar(select(PlatformUser).where(PlatformUser.username == username))
     if user is None or not user.is_active or not verify_password(password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect platform credentials")
+    token = create_access_token(
+        str(user.id),
+        "platform_owner",
+        scope="platform",
+        token_version=user.auth_token_version,
+    )
+    if response is not None:
+        set_auth_cookie(response, "platform_access_token", token)
     return Token(
-        access_token=create_access_token(str(user.id), "platform_owner", scope="platform"),
+        access_token=token,
         role="platform_owner",
     )
+
+
+@router.post("/auth/logout", status_code=204)
+def platform_logout(
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: PlatformUser = Depends(require_platform_owner),
+):
+    current_user.auth_token_version += 1
+    db.commit()
+    clear_auth_cookie(response, "platform_access_token")
 
 
 def _platform_subscription_counts(db: Session):

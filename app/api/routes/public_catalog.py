@@ -1,5 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -95,19 +95,35 @@ def get_public_shop(slug: str, db: Session = Depends(get_db)):
 @router.get("/shops/{slug}/products", response_model=list[PublicProductRead])
 def list_public_products(
     slug: str,
-    q: str | None = Query(None),
-    category: str | None = Query(None),
+    response: Response,
+    q: str | None = Query(None, max_length=100),
+    category: str | None = Query(None, max_length=100),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
     shop = _get_shop(db, slug)
-    products = db.scalars(_product_query(shop.id, q=q, category=category)).all()
+    base_query = _product_query(shop.id, q=q, category=category)
+    total = db.scalar(select(func.count()).select_from(base_query.subquery())) or 0
+    products = db.scalars(base_query.offset(skip).limit(limit)).all()
+    product_ids = [product.id for product in products]
+    variants = (
+        db.scalars(
+            select(Variant)
+            .where(Variant.product_id.in_(product_ids), Variant.is_active.is_(True))
+            .order_by(Variant.product_id, Variant.id)
+        ).all()
+        if product_ids
+        else []
+    )
+    variants_by_product: dict[int, list[Variant]] = {}
+    for variant in variants:
+        variants_by_product.setdefault(variant.product_id, []).append(variant)
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Page-Size"] = str(limit)
+    response.headers["X-Next-Offset"] = str(skip + limit) if skip + limit < total else ""
     return [
-        _public_product(
-            product,
-            db.scalars(
-                select(Variant).where(Variant.product_id == product.id, Variant.is_active.is_(True))
-            ).all(),
-        )
+        _public_product(product, variants_by_product.get(product.id, []))
         for product in products
     ]
 

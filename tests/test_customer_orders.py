@@ -83,17 +83,17 @@ def public_order_client() -> Generator[tuple[TestClient, int, sessionmaker], Non
             quantity=10,
         )
         db.add(variant)
-        cashier = User(
+        approving_manager = User(
             shop_id=shop.id,
-            full_name="Order Test Cashier",
-            username="order_test_cashier",
+            full_name="Order Test Manager",
+            username="order_test_manager",
             password_hash="unused",
-            role=UserRole.CASHIER,
+            role=UserRole.MANAGER,
         )
-        db.add(cashier)
+        db.add(approving_manager)
         db.commit()
         variant_id = variant.id
-        active_user = {"user": cashier}
+        active_user = {"user": approving_manager}
 
     def override_db() -> Generator[Session, None, None]:
         with test_session() as db:
@@ -135,6 +135,34 @@ def test_public_order_is_created_with_human_readable_number(public_order_client)
         customer = db.query(Customer).filter_by(id=order.customer_id).one()
         assert customer.full_name == "Amina Otieno"
         assert customer.phone_normalized == "254712345678"
+
+
+def test_public_order_idempotency_key_returns_the_original_order(public_order_client):
+    client, variant_id, _ = public_order_client
+    payload = {
+        "items": [{"variant_id": variant_id, "quantity": 1}],
+        "customer_name": "Amina Otieno",
+        "customer_phone": "0712345678",
+        "fulfilment": "delivery",
+        "payment_method": "pay_on_delivery",
+        "delivery_address": "Town centre",
+    }
+
+    first = client.post(
+        "/public/shops/order-test/orders",
+        json=payload,
+        headers={"Idempotency-Key": "checkout-retry-001"},
+    )
+    second = client.post(
+        "/public/shops/order-test/orders",
+        json=payload,
+        headers={"Idempotency-Key": "checkout-retry-001"},
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] == first.json()["id"]
+    assert len(client.get("/orders").json()) == 1
 
 
 def test_order_tracking_code_is_short_unique_and_only_returns_public_status(public_order_client):

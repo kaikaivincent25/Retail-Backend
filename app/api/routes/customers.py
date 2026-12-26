@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import logging
+import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select, update
@@ -37,6 +39,7 @@ from app.services.customer_payments import (
 from app.services.customer_identity import normalize_customer_phone
 
 router = APIRouter(prefix="/customers", tags=["Customers"])
+logger = logging.getLogger(__name__)
 
 
 @router.get("", response_model=list[CustomerRead])
@@ -555,7 +558,9 @@ def make_payment(
         raise HTTPException(status_code=422, detail=str(e))
     except AccountingError as exc:
         db.rollback()
+        error_id = secrets.token_hex(8)
+        logger.exception("Customer payment accounting failure [%s]", error_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Accounting could not post this payment: {exc}",
+            detail=f"Accounting could not post this payment. Reference: {error_id}",
         ) from exc

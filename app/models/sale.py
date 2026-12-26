@@ -37,6 +37,7 @@ class Sale(TimestampMixin, Base):
     __tablename__ = "sales"
     __table_args__ = (
         UniqueConstraint("shop_id", "client_id", name="uq_sales_shop_client_id"),
+        UniqueConstraint("mpesa_receipt_number", name="uq_sales_mpesa_receipt_number"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

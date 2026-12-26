@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -65,12 +66,10 @@ def parse_ai_json(data: dict) -> dict:
     return json.loads(cleaned)
 
 
-def provider_error(exc: httpx.HTTPStatusError) -> str:
-    try:
-        detail = exc.response.json().get("error", {}).get("message")
-    except (ValueError, json.JSONDecodeError):
-        detail = None
-    return f"Gemini API error ({exc.response.status_code}){f': {detail}' if detail else ''}"
+def _ai_failure(message: str, exc: Exception) -> HTTPException:
+    error_id = secrets.token_hex(8)
+    logger.exception("AI provider failure [%s]", error_id, exc_info=exc)
+    return HTTPException(status_code=502, detail=f"{message} Reference: {error_id}")
 
 
 async def generate_ai_json(prompt: str) -> dict:
@@ -142,10 +141,9 @@ async def product_import_suggestions(
         parsed = await generate_ai_json(prompt)
         return ProductImportAiResponse.model_validate(parsed)
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=provider_error(exc)) from exc
+        raise _ai_failure("The AI provider could not complete the request.", exc) from exc
     except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError, ValueError) as exc:
-        logger.exception("Gemini product-import response could not be parsed")
-        raise HTTPException(status_code=502, detail=f"AI returned an unreadable response: {exc}") from exc
+        raise _ai_failure("The AI provider returned an unusable response.", exc) from exc
 
 
 @router.post("/product-description", response_model=ProductDescriptionAiResponse)
@@ -170,10 +168,9 @@ async def product_description(
         parsed = await generate_ai_json(prompt)
         return ProductDescriptionAiResponse.model_validate(parsed)
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=provider_error(exc)) from exc
+        raise _ai_failure("The AI provider could not complete the request.", exc) from exc
     except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError, ValueError) as exc:
-        logger.exception("Gemini product description response could not be parsed")
-        raise HTTPException(status_code=502, detail=f"AI returned an unreadable response: {exc}") from exc
+        raise _ai_failure("The AI provider returned an unusable response.", exc) from exc
 
 
 def money(value: Decimal | int | float | None) -> float:
@@ -347,7 +344,6 @@ async def business_assistant(
     try:
         return BusinessAssistantResponse.model_validate(await generate_ai_json(prompt))
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=provider_error(exc)) from exc
+        raise _ai_failure("The AI provider could not complete the request.", exc) from exc
     except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError, ValueError) as exc:
-        logger.exception("Gemini business-assistant response could not be parsed")
-        raise HTTPException(status_code=502, detail=f"AI returned an unreadable response: {exc}") from exc
+        raise _ai_failure("The AI provider returned an unusable response.", exc) from exc

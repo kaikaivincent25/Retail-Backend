@@ -1,5 +1,6 @@
 from datetime import date as date_type
-from uuid import UUID
+from uuid import UUID, uuid4
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -43,6 +44,7 @@ from app.services.sales import (
     release_pending_sale,
 )
 router = APIRouter(prefix="/sales", tags=["Sales"])
+logger = logging.getLogger(__name__)
 
 
 def _find_sale_by_client_id(db: Session, shop_id: int, client_id: UUID) -> Sale | None:
@@ -99,9 +101,11 @@ def create_sale(
         raise HTTPException(status_code=422, detail=str(e))
     except AccountingError as exc:
         db.rollback()
+        error_id = uuid4().hex[:16]
+        logger.exception("Sale accounting failure [%s]", error_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Accounting could not post this sale; no sale was recorded. {exc}",
+            detail=f"Accounting could not post this sale; no sale was recorded. Reference: {error_id}",
         ) from exc
 
     return sale
@@ -143,14 +147,15 @@ def create_mpesa_sale(
     except MpesaConfigurationError as exc:
         if sale is not None:
             release_pending_sale(db, sale.id)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        error_id = uuid4().hex[:16]
+        logger.exception("M-Pesa configuration failure [%s]", error_id)
+        raise HTTPException(status_code=503, detail=f"M-Pesa payment service is not configured. Reference: {error_id}") from exc
     except MpesaRequestError as exc:
         if exc.definitive_rejection and sale is not None:
             release_pending_sale(db, sale.id)
-        detail = str(exc)
-        if not exc.definitive_rejection and sale is not None:
-            detail = f"{detail} Pending sale #{sale.id} remains reserved; do not retry until checked."
-        raise HTTPException(status_code=502, detail=detail) from exc
+        error_id = uuid4().hex[:16]
+        logger.exception("M-Pesa request failure [%s]", error_id)
+        raise HTTPException(status_code=502, detail=f"M-Pesa payment could not be started. Reference: {error_id}") from exc
 
     return sale
 
@@ -203,7 +208,7 @@ def confirm_manual_mpesa_sale(
     sale_id: int,
     payload: ManualPaymentConfirm,
     db: Session = Depends(get_db),
-    user: User = Depends(require_cashier),
+    user: User = Depends(require_manager),
 ):
     sale = db.scalar(
         _sale_query_for_shop(user.shop_id).where(Sale.id == sale_id).with_for_update()
@@ -218,9 +223,11 @@ def confirm_manual_mpesa_sale(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AccountingError as exc:
         db.rollback()
+        error_id = uuid4().hex[:16]
+        logger.exception("Manual payment accounting failure [%s]", error_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Accounting could not post this payment; no payment was recorded. {exc}",
+            detail=f"Accounting could not post this payment; no payment was recorded. Reference: {error_id}",
         ) from exc
 
 
@@ -255,9 +262,11 @@ def mpesa_callback(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AccountingError as exc:
         db.rollback()
+        error_id = uuid4().hex[:16]
+        logger.exception("M-Pesa callback accounting failure [%s]", error_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Accounting could not post the confirmed sale. {exc}",
+            detail=f"Accounting could not post the confirmed sale. Reference: {error_id}",
         ) from exc
     return {
         "ResultCode": 0,
@@ -297,9 +306,13 @@ def reconcile_mpesa_sale(
     try:
         provider_status = query_stk_status(sale.mpesa_checkout_request_id)
     except MpesaConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        error_id = uuid4().hex[:16]
+        logger.exception("M-Pesa reconciliation configuration failure [%s]", error_id)
+        raise HTTPException(status_code=503, detail=f"M-Pesa reconciliation is not configured. Reference: {error_id}") from exc
     except MpesaRequestError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        error_id = uuid4().hex[:16]
+        logger.exception("M-Pesa reconciliation request failure [%s]", error_id)
+        raise HTTPException(status_code=502, detail=f"M-Pesa reconciliation is temporarily unavailable. Reference: {error_id}") from exc
 
     try:
         updated_sale = apply_stk_reconciliation(
@@ -312,9 +325,11 @@ def reconcile_mpesa_sale(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AccountingError as exc:
         db.rollback()
+        error_id = uuid4().hex[:16]
+        logger.exception("M-Pesa reconciliation accounting failure [%s]", error_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Accounting could not post the reconciled sale. {exc}",
+            detail=f"Accounting could not post the reconciled sale. Reference: {error_id}",
         ) from exc
 
     messages = {

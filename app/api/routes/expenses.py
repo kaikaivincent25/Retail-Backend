@@ -1,4 +1,6 @@
 from decimal import Decimal
+import logging
+import secrets
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
@@ -15,6 +17,7 @@ from app.services.accounting import AccountingError, post_expense
 from app.services.billing import require_feature
 
 router = APIRouter(prefix="/expenses", tags=["Expenses"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("", response_model=ExpenseRead, status_code=201)
@@ -68,9 +71,11 @@ def create_expense(
         post_expense(db, expense, user.shop_id)
     except AccountingError as exc:
         db.rollback()
+        error_id = secrets.token_hex(8)
+        logger.exception("Expense accounting failure [%s]", error_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Accounting could not post this expense; no expense was recorded. {exc}",
+            detail=f"Accounting could not post this expense; no expense was recorded. Reference: {error_id}",
         ) from exc
     db.commit()
     db.refresh(expense)

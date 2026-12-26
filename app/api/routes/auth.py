@@ -2,7 +2,7 @@ import logging
 import re
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import clear_auth_cookie, create_access_token, hash_password, set_auth_cookie, verify_password
 from app.models.activity_log import ActivityAction
 from app.models.billing import BillingPlan, Subscription, SubscriptionStatus
 from app.models.shop import Shop
@@ -36,7 +36,7 @@ def make_shop_slug(name: str, db: Session) -> str:
 
 
 @router.post("/signup", response_model=Token, status_code=201)
-def signup(payload: ShopSignup, db: Session = Depends(get_db)):
+def signup(payload: ShopSignup, response: Response, db: Session = Depends(get_db)):
     if db.scalar(select(Shop).where(Shop.name == payload.shop_name)):
         raise HTTPException(
             status_code=409,
@@ -93,13 +93,18 @@ def signup(payload: ShopSignup, db: Session = Depends(get_db)):
     )
     db.commit()
 
-    token = create_access_token(subject=str(admin.id), role=admin.role.value)
+    token = create_access_token(
+        subject=str(admin.id), role=admin.role.value, token_version=admin.auth_token_version
+    )
+    set_auth_cookie(response, "retail_access_token", token)
     return Token(access_token=token, role=admin.role.value)
 
 
 @router.post("/login", response_model=Token)
 def login(
-    form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)
+    response: Response,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
 ):
     # Keep authentication independent of unrelated user columns. This also gives
     # deployments with a partially-applied schema a useful database error rather
@@ -107,7 +112,7 @@ def login(
     try:
         user_row = db.execute(
             text(
-                "SELECT id, password_hash, role, is_active "
+                "SELECT id, password_hash, role, is_active, auth_token_version "
                 "FROM users WHERE username = :username LIMIT 1"
             ),
             {"username": form_data.username},
@@ -128,7 +133,13 @@ def login(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         role = user_row["role"].value if hasattr(user_row["role"], "value") else str(user_row["role"])
-        token = create_access_token(subject=str(user_row["id"]), role=role)
+        token = create_access_token(
+            subject=str(user_row["id"]),
+            role=role,
+            token_version=user_row["auth_token_version"],
+        )
+        if response is not None:
+            set_auth_cookie(response, "retail_access_token", token)
         log_activity(db, user_id=user_row["id"], action=ActivityAction.LOGIN)
         db.commit()
         return Token(access_token=token, role=role)
@@ -141,6 +152,17 @@ def login(
             status_code=503,
             detail="Authentication could not be completed. Check the Render service logs.",
         )
+
+
+@router.post("/logout", status_code=204)
+def logout(
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    current_user.auth_token_version += 1
+    db.commit()
+    clear_auth_cookie(response, "retail_access_token")
 
 
 @router.get("/me", response_model=UserRead)
@@ -180,4 +202,5 @@ def change_password(
         raise HTTPException(status_code=422, detail="Current password is incorrect")
 
     current_user.password_hash = hash_password(payload.new_password)
+    current_user.auth_token_version += 1
     db.commit()

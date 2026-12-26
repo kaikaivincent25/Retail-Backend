@@ -434,6 +434,15 @@ def confirm_manual_payment(
     }:
         raise SaleError("This sale is not awaiting a manual M-Pesa payment")
 
+    existing_sale = db.scalar(
+        select(Sale).where(
+            Sale.mpesa_receipt_number == receipt_number,
+            Sale.id != sale.id,
+        )
+    )
+    if existing_sale is not None:
+        raise SaleError("This M-Pesa receipt has already been recorded")
+
     sale.status = SaleStatus.COMPLETED
     sale.amount_received = sale.total
     sale.change = Decimal("0.00")

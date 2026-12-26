@@ -8,7 +8,11 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.billing import BillingPayment, BillingPaymentStatus, BillingPlan, Subscription, SubscriptionStatus
 from app.services.billing import add_billing_months, utc_now
-from app.services.mpesa import normalize_phone_number, request_stk_push_for_reference
+from app.services.mpesa import (
+    normalize_phone_number,
+    parse_stk_callback_payload,
+    request_stk_push_for_reference,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +60,8 @@ def create_billing_payment(
 
 def process_billing_stk_callback(db: Session, payload: dict[str, Any]) -> bool:
     try:
-        callback = payload["Body"]["stkCallback"]
-        checkout_request_id = str(callback["CheckoutRequestID"])
-        result_code = int(callback["ResultCode"])
-    except (KeyError, TypeError, ValueError) as exc:
+        callback, checkout_request_id, merchant_request_id, result_code = parse_stk_callback_payload(payload)
+    except ValueError as exc:
         raise ValueError("Malformed Safaricom billing callback.") from exc
 
     payment = db.scalar(
@@ -70,7 +72,7 @@ def process_billing_stk_callback(db: Session, payload: dict[str, Any]) -> bool:
         return False
     if payment.status != BillingPaymentStatus.PENDING:
         return True
-    if str(callback.get("MerchantRequestID")) != payment.merchant_request_id:
+    if merchant_request_id != payment.merchant_request_id:
         logger.error("Daraja merchant request did not match billing payment %s", payment.id)
         return False
 

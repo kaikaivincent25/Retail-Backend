@@ -1,13 +1,11 @@
 import asyncio
 import logging
 import secrets
-from pathlib import Path
 
-from alembic import command
-from alembic.config import Config
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.api.routes import (
     audit,
@@ -33,14 +31,33 @@ from app.api.routes import (
 )
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.rate_limit import rate_limiter
 from app.services.cash_sessions import auto_close_expired_sessions
 
 logger = logging.getLogger(__name__)
 cash_session_auto_close_task: asyncio.Task | None = None
+CASH_SESSION_WORKER_LOCK_ID = 8_471_203
 
 
 def _auto_close_expired_cash_sessions() -> int:
     with SessionLocal() as db:
+        # PostgreSQL advisory locks coordinate this worker across all web
+        # instances. SQLite/local test runs remain single-process and do not
+        # need a distributed lock.
+        if db.get_bind().dialect.name == "postgresql":
+            acquired = db.scalar(
+                text("SELECT pg_try_advisory_lock(:lock_id)"),
+                {"lock_id": CASH_SESSION_WORKER_LOCK_ID},
+            )
+            if not acquired:
+                return 0
+            try:
+                return auto_close_expired_sessions(db)
+            finally:
+                db.execute(
+                    text("SELECT pg_advisory_unlock(:lock_id)"),
+                    {"lock_id": CASH_SESSION_WORKER_LOCK_ID},
+                )
         return auto_close_expired_sessions(db)
 
 
@@ -55,16 +72,13 @@ async def _cash_session_auto_close_worker() -> None:
         await asyncio.sleep(30)
 
 
-def run_database_migrations() -> None:
-    if settings.ENVIRONMENT.lower() == "test":
-        return
-
-    config = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
-    config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
-    command.upgrade(config, "head")
-
-
-app = FastAPI(title=settings.APP_NAME)
+is_production = settings.ENVIRONMENT.lower() in {"production", "prod"}
+app = FastAPI(
+    title=settings.APP_NAME,
+    docs_url=None if is_production else "/docs",
+    redoc_url=None if is_production else "/redoc",
+    openapi_url=None if is_production else "/openapi.json",
+)
 
 
 @app.exception_handler(Exception)
@@ -85,25 +99,53 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    rate_limit = _rate_limit_for_request(request)
+    if rate_limit is not None:
+        endpoint, limit, window_seconds = rate_limit
+        client_host = request.client.host if request.client else "unknown"
+        retry_after = rate_limiter.retry_after(
+            f"{client_host}:{endpoint}",
+            limit=limit,
+            window_seconds=window_seconds,
+        )
+        if retry_after is not None:
+            response = JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests. Please try again later."},
+                headers={"Retry-After": str(retry_after)},
+            )
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Cache-Control", "no-store")
+            return response
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    if request.url.path.startswith(("/auth", "/platform/auth")):
+    if request.url.path.startswith(("/auth", "/platform/auth", "/public/orders")):
         response.headers.setdefault("Cache-Control", "no-store")
     if settings.ENVIRONMENT.lower() in {"production", "prod"} and request.url.scheme == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
+
+def _rate_limit_for_request(request: Request) -> tuple[str, int, int] | None:
+    path = request.url.path
+    method = request.method.upper()
+    if path == "/auth/login" and method == "POST":
+        return ("auth-login", 10, 300)
+    if path == "/auth/signup" and method == "POST":
+        return ("auth-signup", 5, 3600)
+    if path.startswith("/public/shops/") and path.endswith("/orders") and method == "POST":
+        return ("public-order-create", 20, 600)
+    if path.startswith("/public/orders/") and method == "POST":
+        return ("public-order-mutation", 10, 600)
+    return None
+
 @app.on_event("startup")
 def startup() -> None:
     global cash_session_auto_close_task
-    try:
-        run_database_migrations()
-    except Exception:
-        logger.exception("Database migration failed during startup")
-        raise
     if settings.ENVIRONMENT.lower() != "test":
         cash_session_auto_close_task = asyncio.create_task(
             _cash_session_auto_close_worker()
