@@ -9,13 +9,17 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 def set_auth_cookie(response, name: str, token: str) -> None:
+    is_production = settings.ENVIRONMENT.lower() in {"production", "prod"}
     response.set_cookie(
         name,
         token,
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         httponly=True,
-        secure=settings.ENVIRONMENT.lower() in {"production", "prod"},
-        samesite="lax",
+        secure=is_production,
+        # The deployed frontend (vercel.app) and API (onrender.com) are
+        # cross-site, so SameSite=Lax prevents the auth cookie from being sent
+        # on browser API requests. Local development remains Lax.
+        samesite="none" if is_production else "lax",
         path="/",
     )
 
